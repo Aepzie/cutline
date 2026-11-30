@@ -2,15 +2,11 @@ import {
   CaptionStyleSchema,
   animationAt,
   animationSampleTimes,
-  captionCenterY,
-  captionTokens,
   clipEnd,
-  layoutWords,
   clipSpeed,
   isFreeze,
   isReversed,
   previousAdjacent,
-  resolveActiveWordIntervals,
   resolveAudioSegments,
   segmentSourceTime,
   sourceTimeAt,
@@ -25,7 +21,6 @@ import {
   type VisualClip,
 } from '@cutline/core';
 import { add, isConstant, keyframePoints, multiply, num, piecewise, type Point } from './expr';
-import { createFontMeasure, resolveFontFile } from './fonts';
 import { shapeSource } from './shape';
 
 export interface GraphOptions {
@@ -345,6 +340,7 @@ export function buildRenderGraph(
         const from = Math.max(clip.start, start);
         const to = Math.min(clipEnd(clip), end);
         if (to <= from) continue;
+        if (style.highlightColor) warnings.add('caption word highlighting is preview-only');
         base = drawCaption(
           chains,
           base,
@@ -353,12 +349,10 @@ export function buildRenderGraph(
           style,
           from - start,
           to - start,
-          clip.start - start,
           W,
           H,
           sx,
           opts,
-          warnings,
         );
         continue;
       }
@@ -603,119 +597,52 @@ function drawCaption(
   style: ReturnType<typeof CaptionStyleSchema.parse>,
   from: number,
   to: number,
-  clipStart: number,
   W: number,
   H: number,
   sx: number,
   opts: GraphOptions,
-  warnings: Set<string>,
 ): string {
   const size = style.fontSize * sx;
   const pad = Math.round(size * 0.35);
-  const fontFile = opts.fontFile
-    ? opts.fontFile(style.fontFamily, true, false)
-    : resolveFontFile(style.fontFamily, true, false);
-  const measure = createFontMeasure(fontFile, size, true);
-
-  const { tokens, timed } = captionTokens(clip.text, clip.words);
-  const lines = layoutWords(tokens, measure, style.maxWidth * W);
-  if (lines.length === 0) return base;
-
+  const lines = wrapText(clip.text, size, style.maxWidth * W, true).split('\n');
   const lineHeight = size * 1.25;
-  const boxW = Math.max(0, ...lines.map((l) => l.width)) + pad * 2;
-  const boxH = lines.length * lineHeight + pad * 2;
-  const centerY = captionCenterY(H, style, boxH);
-  const boxTop = centerY - boxH / 2;
-
-  const steps: string[] = [];
+  const blockHeight = lines.length * lineHeight + pad * 2;
+  const margin = style.margin * H;
+  const blockY =
+    style.position === 'top'
+      ? margin
+      : style.position === 'middle'
+        ? (H - blockHeight) / 2
+        : H - margin - blockHeight;
+  const textTop = blockY + pad + (lineHeight - size) / 2;
+  let current = base;
 
   if (style.backgroundColor) {
-    const boxX = (W - boxW) / 2;
-    const boxY = boxTop;
-    steps.push(
-      `drawbox=x='${num(boxX)}':y='${num(boxY)}':w='${num(boxW)}':h='${num(boxH)}':color=${ffColor(style.backgroundColor)}:t=fill:enable='between(t,${num(from)},${num(to)})'`,
+    const maxLineWidth = Math.max(...lines.map((line) => line.length * size * 0.58));
+    const boxWidth = Math.min(style.maxWidth * W, maxLineWidth) + pad * 2;
+    const background = `${out}_background`;
+    chains.push(
+      `[${current}]drawbox=x='${num((W - boxWidth) / 2)}':y='${num(blockY)}':w='${num(boxWidth)}':h='${num(blockHeight)}':color=${ffColor(style.backgroundColor)}:t=fill:enable='between(t,${num(from)},${num(to)})'[${background}]`,
     );
+    current = background;
   }
 
-  // Base caption lines
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    const lineText = line.words.map((w) => w.text).join(' ');
-    const lineX = (W - line.width) / 2;
-    const lineY = boxTop + pad + i * lineHeight + (lineHeight - size) / 2;
+  for (let index = 0; index < lines.length; index++) {
     const parts = [
-      `textfile=${filterPath(opts.textFile(lineText))}`,
+      `textfile=${filterPath(opts.textFile(lines[index]!))}`,
       'expansion=none',
       fontOption(style.fontFamily, true, false, opts.fontFile),
       `fontsize=${num(size)}`,
       `fontcolor=${ffColor(style.color)}`,
-      'y_align=font',
-      `x='${num(lineX)}'`,
-      `y='${num(lineY)}'`,
+      'text_align=C',
+      `x='(w-text_w)/2'`,
+      `y='${num(textTop + index * lineHeight)}'`,
       `enable='between(t,${num(from)},${num(to)})'`,
     ];
-    steps.push(`drawtext=${parts.join(':')}`);
+    const next = index === lines.length - 1 ? out : `${out}_line${index}`;
+    chains.push(`[${current}]drawtext=${parts.join(':')}[${next}]`);
+    current = next;
   }
 
-  // Timed word highlight overlays
-  if (style.highlightColor && timed && clip.words) {
-    warnings.add('caption word highlighting is approximate in server renders');
-    const activeMap = resolveActiveWordIntervals(clip.words);
-    const MAX_HIGHLIGHT_WORDS = 200;
-    let highlightCount = 0;
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!;
-      const lineX = (W - line.width) / 2;
-      const lineY = boxTop + pad + i * lineHeight + (lineHeight - size) / 2;
-
-      for (const word of line.words) {
-        if (highlightCount >= MAX_HIGHLIGHT_WORDS) {
-          warnings.add('caption word highlighting capped to 200 words');
-          break;
-        }
-        const intervals = activeMap.get(word.index);
-        if (!intervals || intervals.length === 0) continue;
-
-        const visibleIntervals: Array<{ s: number; e: number }> = [];
-        for (const iv of intervals) {
-          const s = Math.max(from, clipStart + iv.start);
-          const e = Math.min(to, clipStart + iv.end);
-          if (e > s) {
-            visibleIntervals.push({ s, e });
-          }
-        }
-        if (visibleIntervals.length === 0) continue;
-
-        highlightCount++;
-        const wordX = lineX + word.x;
-        const wordY = lineY;
-        const enableExpr = visibleIntervals
-          .map((iv) => `between(t,${num(iv.s)},${num(iv.e)})`)
-          .join('+');
-        const highlightParts = [
-          `textfile=${filterPath(opts.textFile(word.text))}`,
-          'expansion=none',
-          fontOption(style.fontFamily, true, false, opts.fontFile),
-          `fontsize=${num(size)}`,
-          `fontcolor=${ffColor(style.highlightColor)}`,
-          'y_align=font',
-          `x='${num(wordX)}'`,
-          `y='${num(wordY)}'`,
-          `enable='between(t,${num(from)},${num(to)})*(${enableExpr})'`,
-        ];
-        steps.push(`drawtext=${highlightParts.join(':')}`);
-      }
-    }
-  }
-
-  let current = base;
-  for (let i = 0; i < steps.length; i++) {
-    const isLast = i === steps.length - 1;
-    const nextTag = isLast ? out : `${out}_c${i}`;
-    chains.push(`[${current}]${steps[i]}[${nextTag}]`);
-    current = nextTag;
-  }
-
-  return current;
+  return out;
 }
