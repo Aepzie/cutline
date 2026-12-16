@@ -77,7 +77,7 @@ export class Ffmpeg {
         }
       });
       child.on('error', (err) => reject(err));
-      child.on('close', (code) => {
+      child.on('close', (code, signal) => {
         if (code === 0) resolve({ stdout: Buffer.concat(chunks), stderr });
         else {
           const tail = stderr
@@ -91,7 +91,11 @@ export class Ffmpeg {
             )
             .slice(-15)
             .join('\n');
-          reject(new Error(`ffmpeg exited with code ${code}:\n${tail.slice(-STDERR_TAIL)}`));
+          reject(
+            new Error(
+              `ffmpeg exited with code ${code}${signal ? ` (signal ${signal})` : ''}:\n${tail.slice(-STDERR_TAIL)}`,
+            ),
+          );
         }
       });
     });

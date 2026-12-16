@@ -158,6 +158,7 @@ export class Renderer {
             `[${graph.audio}]`,
             '-c:v',
             'libx264',
+
             '-preset',
             preset,
             '-crf',
